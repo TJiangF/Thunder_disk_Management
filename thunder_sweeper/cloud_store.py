@@ -101,21 +101,35 @@ def upload_thumbs(api, limit=0, on_progress=None):
     if limit:
         files = files[:limit]
     root_id = ensure_folder(api, "", THUMB_DIR)
-    total = len(files)
+    remote_cache = {}
+    uploaded = 0
     for idx, (vid, path) in enumerate(files, 1):
         rel = f"{vid}/{path.name}"
-        if thumbs.get(rel):
+        if vid not in remote_cache:
+            folder_id = ensure_folder(api, root_id, vid)
+            try:
+                entries = api.list_folder(folder_id)
+            except Exception:
+                entries = []
+            remote_cache[vid] = {
+                e.get("name") for e in entries
+                if e.get("kind") == "drive#file"
+            }
+        if path.name in remote_cache[vid]:
+            thumbs[rel] = int(time.time())
             continue
         folder_id = ensure_folder(api, root_id, vid)
         data = path.read_bytes()
         api.upload_file(path.name, folder_id, data)
         thumbs[rel] = int(time.time())
-        if idx % 20 == 0:
+        remote_cache[vid].add(path.name)
+        uploaded += 1
+        if uploaded % 20 == 0:
             save_state(state)
         if on_progress:
-            on_progress(idx, total, rel)
+            on_progress(idx, len(files), rel)
     save_state(state)
-    return total
+    return uploaded
 
 
 def download_thumbs(api):
