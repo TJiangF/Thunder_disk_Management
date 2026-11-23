@@ -1958,7 +1958,9 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
             if auth_enabled and not self._session_ok():
                 api = ((self.headers.get("X-Requested-With") or "").lower() == "xmlhttprequest"
                        or parsed.path.startswith(("/thumb/", "/play/", "/download/",
-                                                   "/stream/", "/open/")))
+                                                   "/stream/", "/open/", "/organize",
+                                                   "/dedupe", "/categories",
+                                                   "/cloudsync", "/shots", "/apply")))
                 if api:
                     self._send(401, b'{"ok":false,"error":"login required"}',
                                "application/json")
