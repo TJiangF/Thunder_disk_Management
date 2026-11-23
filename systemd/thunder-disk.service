@@ -1,0 +1,21 @@
+[Unit]
+Description=Thunder Disk Management
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=newapp
+Group=newapp
+WorkingDirectory=/opt/thunder-disk
+Environment=PYTHONUNBUFFERED=1
+Environment=THUNDER_SWEEPER_HOME=/opt/thunder-disk
+EnvironmentFile=/opt/thunder-disk/config.env
+ExecStart=/opt/thunder-disk/.venv/bin/python -m thunder_sweeper review --server --port 9200
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

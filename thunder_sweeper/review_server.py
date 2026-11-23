@@ -21,11 +21,12 @@ import sys
 import threading
 import time
 import webbrowser
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import categories, classify, dedupe, organize, screenshots, util
+from . import auth, categories, classify, cloud_store, dedupe, organize, screenshots, util
 
 
 class _FastHTTPServer(ThreadingHTTPServer):
@@ -208,6 +209,10 @@ PAGE = r"""<!doctype html>
     <button onclick="clearSel()">清空选择</button>
     <button class="primary" onclick="submitSel()">提交删除</button>
     <button class="danger" onclick="shutdownServer()" title="停止本地服务并退出">关闭服务</button>
+    <button onclick="runServerTask('/scan')">扫描</button>
+    <button onclick="runServerTask('/classify')">分类</button>
+    <button onclick="cloudSyncNow()">云端同步</button>
+    <button onclick="location.href='/logout'">退出</button>
   </div>
   <div class="row" style="margin-top:8px">
     <span class="stat">筛选：</span>
@@ -1174,6 +1179,23 @@ function _bindTableDrag() {
 }
 function clearSel() { selected.clear(); selectedFolders.clear(); render(); }
 
+/* ---------------- server tasks ---------------- */
+async function runServerTask(path) {
+  if (!confirm('确认执行这个任务？')) return;
+  try {
+    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const j = await r.json();
+    toast(j.ok ? '任务已开始' : (j.error || '任务失败'));
+  } catch (e) { toast('请求失败'); }
+}
+async function cloudSyncNow() {
+  if (!confirm('同步分类配置和缩略图到迅雷云盘？')) return;
+  try {
+    const r = await fetch('/cloudsync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const j = await r.json();
+    toast(j.ok ? '云端同步已开始' : (j.error || '云端同步失败'));
+  } catch (e) { toast('请求失败'); }
+}
 /* ---------------- shutdown ---------------- */
 async function shutdownServer() {
   if (!confirm('确定关闭本地管理服务？\\n\\n关闭后本页面将无法再操作，需要重新运行 review 才能打开。')) return;
@@ -1692,7 +1714,8 @@ def _resume_index(videos: list[dict]) -> int:
 
 def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
           play_url_fn=None, shots_fn=None, apply_fn=None, download_url_fn=None,
-          organize_fn=None) -> dict:
+          organize_fn=None, scan_fn=None, classify_fn=None, cloud_sync=None,
+          auth_enabled=False, auth_users_file=None, auth_secret=None) -> dict:
     dataset = videos
     by_id = {v["id"]: v for v in videos}
     resume_index = _resume_index(videos)
@@ -1818,6 +1841,43 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                 shots_state["running"] = False
                 shots_state["finished"] = True
 
+    def login_page(error="", email="") -> str:
+        err = f'<div class="err">{error}</div>' if error else ""
+        return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>迅雷云盘管家 · 登录</title>
+<style>
+body{{margin:0;background:#14161a;color:#e6e8eb;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}}
+.box{{max-width:420px;margin:12vh auto;background:#1b1e24;border:1px solid #2a2e35;border-radius:12px;padding:26px}}
+h1{{font-size:18px;margin:0 0 8px}} label{{display:block;margin-top:10px;color:#9aa4b2}}
+input{{width:100%;box-sizing:border-box;padding:10px;margin-top:4px;background:#0f1115;color:#e6e8eb;border:1px solid #2a2e35;border-radius:8px}}
+button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border-radius:8px;padding:10px;font-size:14px}}
+.err{{background:#3a1d1d;color:#ff8080;border:1px solid #5f2b2b;border-radius:8px;padding:8px;margin-bottom:10px}}
+</style></head><body><div class="box"><h1>迅雷云盘管家</h1>
+<div style="color:#9aa4b2">请使用 admin 账号登录</div>{err}
+<form method="post" action="/login"><label>邮箱</label><input name="email" value="{email}" required>
+<label>密码</label><input name="password" type="password" required>
+<button type="submit">登录</button></form></div></body></html>"""
+
+    def _queue_config_sync():
+        if cloud_sync is None:
+            return
+        def worker():
+            try:
+                cloud_sync.config()
+            except Exception as exc:
+                util.log(f"云端配置同步失败: {exc}", "ERROR")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _queue_thumb_sync():
+        if cloud_sync is None:
+            return
+        def worker():
+            try:
+                cloud_sync.thumbs()
+            except Exception as exc:
+                util.log(f"云端缩略图同步失败: {exc}", "ERROR")
+        threading.Thread(target=worker, daemon=True).start()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -1829,8 +1889,51 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
             self.end_headers()
             self.wfile.write(body)
 
+        def _redirect_login(self):
+            self.send_response(302)
+            self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _session_ok(self):
+            if not auth_enabled:
+                return True
+            raw = self.headers.get("Cookie") or ""
+            cookie = SimpleCookie()
+            try:
+                cookie.load(raw)
+            except Exception:
+                return False
+            value = ""
+            if "tdm_session" in cookie:
+                value = cookie["tdm_session"].value
+            return auth.check_session(value, auth_secret or "", auth_users_file or "")
+
+        def _send_login(self, error="", email=""):
+            body = login_page(error, email).encode("utf-8")
+            self._send(200, body, "text/html; charset=utf-8")
+
         def do_GET(self):
             parsed = urlparse(self.path)
+            if auth_enabled and parsed.path == "/login":
+                if self._session_ok():
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_login()
+                return
+            if auth_enabled and parsed.path == "/logout":
+                self.send_response(303)
+                self.send_header("Location", "/login")
+                self.send_header("Set-Cookie", "tdm_session=; Path=/; Max-Age=0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if auth_enabled and not self._session_ok():
+                self._redirect_login()
+                return
             if parsed.path in ("/", "/index.html"):
                 self._send(200, render_index().encode("utf-8"))
                 return
@@ -1911,6 +2014,11 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                 with organize_lock:
                     payload = {"ok": True, **organize_state}
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                           "application/json")
+                return
+            if parsed.path == "/cloudsync/status" and cloud_sync is not None:
+                self._send(200, json.dumps(cloud_sync.status_payload(),
+                                           ensure_ascii=False).encode("utf-8"),
                            "application/json")
                 return
             self._send(404, b"not found", "text/plain")
@@ -2088,10 +2196,66 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
             except (TypeError, ValueError):
                 length = 0
             raw = self.rfile.read(length) if length else b"{}"
+
+            if auth_enabled and path == "/login":
+                try:
+                    from urllib.parse import parse_qs
+                    fields = parse_qs(raw.decode("utf-8"))
+                except Exception:
+                    fields = {}
+                email = (fields.get("email") or [""])[0]
+                password = (fields.get("password") or [""])[0]
+                if auth.verify_admin(email, password, auth_users_file or ""):
+                    token = auth.make_session(email, auth_secret or "")
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    secure = " Secure" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else ""
+                    self.send_header("Set-Cookie",
+                                     f"tdm_session={token}; Path=/; HttpOnly; SameSite=Lax{secure}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_login("邮箱或密码错误", email)
+                return
+
+            if auth_enabled and not self._session_ok():
+                self._redirect_login()
+                return
+
             try:
                 data = json.loads(raw or b"{}")
             except json.JSONDecodeError:
                 data = {}
+
+            if path == "/scan":
+                if scan_fn is None:
+                    self._send(501, b'{"ok":false,"error":"scan not enabled"}', "application/json")
+                    return
+                threading.Thread(target=scan_fn, daemon=True).start()
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+
+            if path == "/classify":
+                if classify_fn is None:
+                    self._send(501, b'{"ok":false,"error":"classify not enabled"}', "application/json")
+                    return
+                threading.Thread(target=classify_fn, daemon=True).start()
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+
+            if path == "/cloudsync":
+                if cloud_sync is None:
+                    self._send(501, b'{"ok":false,"error":"cloud sync not enabled"}', "application/json")
+                    return
+                def sync_worker():
+                    try:
+                        cloud_sync.config()
+                        cloud_sync.thumbs()
+                    except Exception as exc:
+                        util.log(f"云端同步失败: {exc}", "ERROR")
+                threading.Thread(target=sync_worker, daemon=True).start()
+                self._send(200, b'{"ok":true}', "application/json")
+                return
 
             if path == "/apply":
                 if apply_fn is None:
@@ -2242,6 +2406,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                 else:
                     manual.pop(fid, None)
                 classify.save_manual(manual)
+                _queue_config_sync()
                 vids = util.read_json(util.VIDEOS_FILE) or dataset
                 classified = classify.categorize_files(vids, None, manual)
                 util.atomic_write_json(util.CLASSIFIED_FILE, classified)
@@ -2278,6 +2443,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                     else:
                         manual.pop(fid, None)
                 classify.save_manual(manual)
+                _queue_config_sync()
                 classified = classify.categorize_files(dataset, None, manual)
                 util.atomic_write_json(util.CLASSIFIED_FILE, classified)
                 items = {c["id"]: {"category": c["category"],
@@ -2297,6 +2463,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
             if path == "/categories/add":
                 try:
                     categories.add_node(data.get("parent_id") or None, data.get("name"))
+                    _queue_config_sync()
                     self._send(200, json.dumps({"ok": True, **cats_payload()},
                                                ensure_ascii=False).encode("utf-8"), "application/json")
                 except Exception as exc:
@@ -2307,6 +2474,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
             if path == "/categories/rename":
                 try:
                     categories.rename_node(data.get("id"), data.get("name"))
+                    _queue_config_sync()
                     self._send(200, json.dumps({"ok": True, **cats_payload()},
                                                ensure_ascii=False).encode("utf-8"), "application/json")
                 except Exception as exc:
@@ -2343,6 +2511,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
             if path == "/reset_classify":
                 classify.save_manual({})
                 classify.save_user_rules({"extra": {}, "overrides": []})
+                _queue_config_sync()
                 classified = classify.categorize_files(dataset, {}, {})
                 util.atomic_write_json(util.CLASSIFIED_FILE, classified)
                 items = {c["id"]: {"category": c["category"],
@@ -2383,6 +2552,7 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                 rules = data.get("rules") or {}
                 try:
                     classify.save_user_rules(rules)
+                    _queue_config_sync()
                     rules = classify.load_user_rules()
                     classified = classify.categorize_files(dataset, rules)
                     util.atomic_write_json(util.CLASSIFIED_FILE, classified)

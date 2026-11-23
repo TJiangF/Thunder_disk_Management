@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import categories, chrome_tokens, classify, dedupe, organize, screenshots, thunder_api, util
+from . import categories, chrome_tokens, classify, cloud_store, dedupe, organize, screenshots, thunder_api, util
 
 
 def _check_deps() -> None:
@@ -360,18 +360,55 @@ def cmd_review(args, cfg):
                 _auto_rescan_classify(cfg, api, progress=on_progress)
             return result
 
+    scan_fn = None
+    classify_fn = None
+    cloud_sync = None
+    if api is not None:
+        def scan_fn():
+            _auto_rescan_classify(cfg, api)
+        def classify_fn():
+            source = util.FILES_FILE if util.FILES_FILE.exists() else util.VIDEOS_FILE
+            items = util.read_json(source) or []
+            classified = classify.categorize_files(items)
+            util.atomic_write_json(util.CLASSIFIED_FILE, classified)
+            util.log(f"已重新分类 {len(classified)} 项")
+        cloud_sync = cloud_store.CloudSync(api)
+
+    server_mode = bool(getattr(args, "server", False))
+    auth_users_file = getattr(args, "auth_users_file", None) or os.environ.get("THUNDER_USERS_FILE")
+    auth_secret = getattr(args, "auth_secret", None) or os.environ.get("THUNDER_AUTH_SECRET")
+    if server_mode and cloud_sync is not None:
+        try:
+            cloud_store.download_config(api)
+            util.log("已从迅雷云盘拉取配置存档")
+        except Exception as exc:
+            util.log(f"云端配置拉取失败，继续使用本地配置: {exc}", "WARN")
+
     selections = review_server_serve(videos, args.port, play_url_fn, shots_fn, apply_fn,
-                                     download_url_fn, organize_fn)
+                                     download_url_fn, organize_fn,
+                                     scan_fn=scan_fn, classify_fn=classify_fn,
+                                     cloud_sync=cloud_sync,
+                                     auth_enabled=server_mode,
+                                     auth_users_file=auth_users_file,
+                                     auth_secret=auth_secret,
+                                     open_browser=not server_mode)
     util.log(f"已记录 {len(selections.get('delete', []))} 个待删文件: {util.SELECTIONS_FILE}")
 
 
 def review_server_serve(queue, port, play_url_fn=None, shots_fn=None, apply_fn=None,
-                        download_url_fn=None, organize_fn=None):
+                        download_url_fn=None, organize_fn=None, scan_fn=None,
+                        classify_fn=None, cloud_sync=None, auth_enabled=False,
+                        auth_users_file=None, auth_secret=None, open_browser=True):
     from . import review_server
 
-    return review_server.serve(queue, port=port, open_browser=True,
-                               play_url_fn=play_url_fn, shots_fn=shots_fn, apply_fn=apply_fn,
-                               download_url_fn=download_url_fn, organize_fn=organize_fn)
+    return review_server.serve(
+        queue, port=port, open_browser=open_browser,
+        play_url_fn=play_url_fn, shots_fn=shots_fn, apply_fn=apply_fn,
+        download_url_fn=download_url_fn, organize_fn=organize_fn,
+        scan_fn=scan_fn, classify_fn=classify_fn, cloud_sync=cloud_sync,
+        auth_enabled=auth_enabled, auth_users_file=auth_users_file,
+        auth_secret=auth_secret,
+    )
 
 
 def cmd_apply(args, cfg):
@@ -1136,6 +1173,12 @@ def main(argv=None):
 
     p_review = sub.add_parser("review", help="打开本地管家页面（框图/筛选/审核）")
     p_review.add_argument("--port", type=int, default=8765)
+    p_review.add_argument("--server", action="store_true",
+                          help="服务器模式：启用 admin 登录、云端同步和后台扫描/分类")
+    p_review.add_argument("--auth-users-file", default=None,
+                          help="沿用 lease 站点的 users.json")
+    p_review.add_argument("--auth-secret", default=None,
+                          help="登录 Cookie 签名密钥")
 
     p_apply = sub.add_parser("apply", help="执行删除（移入回收站）")
     p_apply.add_argument("--yes", action="store_true", help="跳过确认")
