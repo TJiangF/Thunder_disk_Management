@@ -35,7 +35,7 @@ def verify_admin(email, password, users_file):
         return False
 
 
-def make_session(email, secret, ttl=7 * 24 * 3600):
+def make_session(email, secret, ttl=30 * 24 * 3600):
     email = (email or "").strip().lower()
     ts = int(time.time())
     payload = f"{email}|{ts}"
@@ -44,7 +44,7 @@ def make_session(email, secret, ttl=7 * 24 * 3600):
     return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
-def check_session(cookie_value, secret, users_file, ttl=7 * 24 * 3600):
+def check_session(cookie_value, secret, users_file, ttl=30 * 24 * 3600):
     if not cookie_value or not secret:
         return False
     try:

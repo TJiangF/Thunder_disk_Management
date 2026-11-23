@@ -46,15 +46,45 @@ def is_significant(f: dict, small_mb: float, large_mb: float) -> bool:
     return size >= small_mb * MB
 
 
+def _normalize_scopes(scope):
+    if not scope:
+        return None
+    if isinstance(scope, str):
+        path = scope.strip("/")
+        return [{"path": "/" + path, "loose": False}] if path else None
+    out = []
+    for item in scope:
+        if isinstance(item, str):
+            path = item.strip("/")
+            if path:
+                out.append({"path": "/" + path, "loose": False})
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip("/")
+            if path:
+                out.append({"path": "/" + path,
+                            "loose": bool(item.get("loose"))})
+    return out or None
+
+
+def _in_scopes(path, scopes):
+    path = path or "/"
+    for item in scopes:
+        root = item["path"]
+        if item.get("loose"):
+            if path == root:
+                return True
+        elif path == root or path.startswith(root + "/"):
+            return True
+    return False
+
+
 def build_plan(files: list[dict], classified: list[dict], base: str = "/整理",
                small_mb: float = 20, large_mb: float = 100,
                move_cats: set | None = None, fix_inside: bool = False,
-               scope: str | None = None) -> dict:
-    scope = ("/" + scope.strip("/")) if scope and scope.strip("/") else None
-    if scope:
-        files = [f for f in files
-                 if (f.get("path") or "/") == scope
-                 or (f.get("path") or "/").startswith(scope + "/")]
+               scope: str | list | None = None) -> dict:
+    scopes = _normalize_scopes(scope)
+    if scopes:
+        files = [f for f in files if _in_scopes(f.get("path") or "/", scopes)]
     cat = {c.get("id"): c.get("category") for c in (classified or [])}
     tree = categories.load_tree()
     paths = {x["id"]: x["path"] for x in categories.flat(tree)}
@@ -159,7 +189,7 @@ def build_plan(files: list[dict], classified: list[dict], base: str = "/整理",
 
     return {
         "base": base,
-        "scope": scope,
+        "scope": scopes,
         "moves": moves,
         "mismatches": mismatches,
         "by_target": {k: v for k, v in sorted(by_target.items())},
@@ -182,7 +212,7 @@ def build_plan(files: list[dict], classified: list[dict], base: str = "/整理",
 
 
 def load_and_build(cfg: dict, move_cats: tuple | None = None, fix_inside: bool = False,
-                   scope: str | None = None) -> dict:
+                   scope: str | list | None = None) -> dict:
     from . import util
 
     files = util.read_json(util.FILES_FILE) or []
@@ -200,10 +230,11 @@ def load_and_build(cfg: dict, move_cats: tuple | None = None, fix_inside: bool =
 
 
 def folder_tree(files: list[dict]) -> list[dict]:
-    """Nested cloud-folder tree (name/path/children/count) for scope selection.
+    """Nested cloud-folder tree for scope selection.
 
-    Built from the ``path`` field (the folder containing each file), so it lists
-    every folder that the scan saw.  ``count`` is the number of files within.
+    Every folder also gets a ``直属文件`` node representing files directly in
+    that folder, excluding files under its subfolders, so loose files can be
+    selected separately.
     """
     direct: dict = collections.Counter()
     paths: set = set()
@@ -219,10 +250,16 @@ def folder_tree(files: list[dict]) -> list[dict]:
         return sum(c for q, c in direct.items()
                    if q == path or q.startswith(path + "/"))
 
+    def loose_node(path: str, count: int) -> dict:
+        return {"name": "直属文件", "path": path, "loose": True,
+                "children": [], "count": count}
+
     def build(prefix: str) -> list[dict]:
         pre = "/" if prefix == "/" else prefix + "/"
         seen: set = set()
         out = []
+        if direct.get(prefix):
+            out.append(loose_node(prefix, direct[prefix]))
         for q in sorted(paths):
             if not q.startswith(pre):
                 continue
@@ -231,8 +268,9 @@ def folder_tree(files: list[dict]) -> list[dict]:
             if child in seen:
                 continue
             seen.add(child)
-            out.append({"name": seg, "path": child,
-                        "children": build(child), "count": count_under(child)})
+            kids = build(child)
+            out.append({"name": seg, "path": child, "children": kids,
+                        "count": count_under(child)})
         return out
 
     return build("/")
@@ -456,7 +494,17 @@ PROTECT_NAMES = {"超级保险箱", "在线解压", "整理", "我的转存"}
 
 
 def clean_junk_folders(api, log=None, protect: set | None = None,
-                       scope: str | None = None) -> dict:
+                       scope: str | list | None = None) -> dict:
+    scopes = _normalize_scopes(scope)
+    if scopes and len(scopes) > 1:
+        deleted, failed = [], []
+        for item in scopes:
+            one = clean_junk_folders(api, log=log, protect=protect,
+                                     scope=[item])
+            deleted.extend(one.get("deleted") or [])
+            failed.extend(one.get("failed") or [])
+        return {"deleted": deleted, "failed": failed}
+    scope = scopes[0]["path"] if scopes else None
     """Recursively delete folders that contain only junk files (apk/html/txt/…)
     or are empty.  Post-order: children first, then parents.
 

@@ -354,6 +354,16 @@ PAGE = r"""<!doctype html>
   </div>
 </div>
 <script>
+async function tdFetch(url, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({}, opts.headers || {}, {'X-Requested-With':'XMLHttpRequest'});
+  const r = await tdFetch(url, opts);
+  if (r.status === 401) {
+    location.href = '/login';
+    throw new Error('登录已失效');
+  }
+  return r;
+}
 const VIDEOS = __VIDEOS_JSON__;
 const RATINGS = __RATINGS_JSON__;
 let LABELS = __LABELS_JSON__;
@@ -413,7 +423,7 @@ function catSelect(v){
 }
 async function setManual(id, value) {
   try {
-    const r = await fetch('/manual', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/manual', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ id, category: value || null })});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
@@ -550,7 +560,7 @@ async function loadDedupe(force) {
   const box = document.getElementById('dedupe-list');
   box.innerHTML = '<p class="stat">扫描中…（按文件大小 + 名称相似度/番号聚类，数据量大时稍等）</p>';
   try {
-    const r = await fetch('/dedupe' + (force ? '?force=1' : ''));
+    const r = await tdFetch('/dedupe' + (force ? '?force=1' : ''));
     const j = await r.json();
     DEDUPE = j.groups || [];
     dedupeExpanded.clear();
@@ -632,38 +642,52 @@ function markAllRedundant() {
 /* ---------------- organize (preview only) ---------------- */
 let ORGANIZE = null;
 let PATHTREE = null;
-let orgScope = null;                 // null = 全部路径
+let orgScopes = [];                  // [] = 全部路径
+function scopeKey(item) { return (item.loose ? 'L:' : 'F:') + item.path; }
+function hasScope(item) { return orgScopes.some(x => scopeKey(x) === scopeKey(item)); }
+function toggleScope(item) {
+  const key = scopeKey(item);
+  const existed = hasScope(item);
+  orgScopes = orgScopes.filter(x => scopeKey(x) !== key);
+  if (!existed) orgScopes.push({path: item.path, loose: !!item.loose});
+  renderPathMenu();
+  loadOrganize(true);
+}
 async function loadPaths() {
   if (PATHTREE) return;
   try {
-    const r = await fetch('/organize/paths');
+    const r = await tdFetch('/organize/paths');
     const j = await r.json();
     PATHTREE = (j && j.tree) || [];
   } catch (e) { PATHTREE = []; }
   renderPathMenu();
 }
 function _pnode(n) {
+  const item = {path: n.path, loose: !!n.loose};
+  const checked = hasScope(item);
   const has = n.children && n.children.length;
   const arrow = has ? '<span class="arrow">›</span>' : '';
   const sub = has ? '<div class="submenu">' + n.children.map(_pnode).join('') + '</div>' : '';
-  const sel = (n.path === orgScope);
-  const check = sel ? '<span class="check">✓</span>' : '';
-  return '<div class="fitem' + (sel ? ' sel' : '') + '" data-path="' + esc(n.path) + '" ' +
-    'onclick="setScope(this.dataset.path); event.stopPropagation();">' +
-    '<span>' + esc(n.name) + ' <span class="stat" style="font-size:11px">' + (n.count || 0) + '</span></span>' +
-    '<span>' + check + arrow + '</span>' + sub + '</div>';
+  const box = '<input type="checkbox" ' + (checked ? 'checked' : '') +
+    ' onclick="event.stopPropagation(); toggleScope({path:this.dataset.path,loose:this.dataset.loose===\'1\'});" ' +
+    'data-path="' + esc(n.path) + '" data-loose="' + (n.loose ? '1' : '0') + '">';
+  return '<div class="fitem' + (checked ? ' sel' : '') + '">' +
+    '<span>' + box + ' ' + esc(n.name) +
+    ' <span class="stat" style="font-size:11px">' + (n.count || 0) + '</span></span>' +
+    '<span>' + arrow + '</span>' + sub + '</div>';
 }
 function renderPathMenu() {
   const box = document.getElementById('path-menu');
   if (!box) return;
   const tree = PATHTREE || [];
   box.innerHTML =
-    '<div class="fitem' + (!orgScope ? ' sel' : '') + '" onclick="setScope(null); event.stopPropagation();">' +
-      '<span>全部路径</span>' + (!orgScope ? '<span class="check">✓</span>' : '') + '</div>' +
+    '<div class="fitem' + (orgScopes.length === 0 ? ' sel' : '') + '" onclick="clearScopes(); event.stopPropagation();">' +
+      '<span>全部路径</span>' + (orgScopes.length === 0 ? '<span class="check">✓</span>' : '') + '</div>' +
     (tree.length ? tree.map(_pnode).join('')
                  : '<div class="fitem"><span class="stat">（暂无路径，先扫描云盘）</span></div>');
   const btn = document.getElementById('path-btn');
-  if (btn) btn.textContent = (orgScope || '全部路径') + ' ▾';
+  if (btn) btn.textContent = orgScopes.length
+    ? ('已选 ' + orgScopes.length + ' 项 ▾') : '全部路径 ▾';
 }
 function togglePathMenu(ev) {
   if (ev) ev.stopPropagation();
@@ -672,8 +696,8 @@ function togglePathMenu(ev) {
   if (m) m.style.display = (m.style.display === 'block') ? 'none' : 'block';
 }
 function closePathMenu() { const m = document.getElementById('path-menu'); if (m) m.style.display = 'none'; }
-function setScope(path) {
-  orgScope = path || null;
+function clearScopes() {
+  orgScopes = [];
   renderPathMenu();
   closePathMenu();
   loadOrganize(true);
@@ -684,9 +708,9 @@ async function loadOrganize(force) {
   box.innerHTML = '<p class="stat">生成方案中…</p>';
   const fx = document.getElementById('org-fix');
   const q = (force ? '?force=1' : '?') + (fx && fx.checked ? '&fix_inside=1' : '') +
-            (orgScope ? ('&scope=' + encodeURIComponent(orgScope)) : '');
+            (orgScopes.length ? ('&scopes=' + encodeURIComponent(JSON.stringify(orgScopes))) : '');
   try {
-    const r = await fetch('/organize' + q);
+    const r = await tdFetch('/organize' + q);
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
     ORGANIZE = j.plan;
@@ -839,7 +863,7 @@ async function saveOverrides() {
 async function _saveRules(extra, overrides, okMsg) {
   const msg = document.getElementById('rule-msg');
   try {
-    const r = await fetch('/rules', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/rules', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ rules: { extra, overrides } })});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
@@ -852,7 +876,7 @@ async function _saveRules(extra, overrides, okMsg) {
   } catch (e) { if (msg) msg.textContent = '保存失败：' + e; }
 }
 async function catsApi(path, body) {
-  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+  const r = await tdFetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body || {})});
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || '失败');
@@ -907,7 +931,7 @@ async function applyBatchCategory() {
   const extra = selectedFolders.size ? ('（含 ' + selectedFolders.size + ' 个文件夹内的视频）') : '';
   if (!confirm('把选中的 ' + ids.length + ' 个视频' + extra + ' 设为「' + label + '」？\n（会从“待删除”选择中移除）')) return;
   try {
-    const r = await fetch('/manual_batch', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/manual_batch', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ ids, category: cat || null })});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
@@ -926,7 +950,7 @@ async function reclassify() {
   const msg = document.getElementById('rule-msg');
   if (msg) msg.textContent = '重新分类中…';
   try {
-    const r = await fetch('/reclassify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const r = await tdFetch('/reclassify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
     applyItems(j.items);
@@ -943,7 +967,7 @@ async function resetClassify() {
   const msg = document.getElementById('rule-msg');
   msg.textContent = '重置中…';
   try {
-    const r = await fetch('/reset_classify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const r = await tdFetch('/reset_classify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
     applyItems(j.items);
@@ -1033,7 +1057,7 @@ let _syncTimer = null;
 function syncSelection() {
   clearTimeout(_syncTimer);
   _syncTimer = setTimeout(() => {
-    fetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'},
+    tdFetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ delete: [...selected], replace: true })}).catch(() => {});
   }, 500);
 }
@@ -1183,7 +1207,7 @@ function clearSel() { selected.clear(); selectedFolders.clear(); render(); }
 async function runServerTask(path) {
   if (!confirm('确认执行这个任务？')) return;
   try {
-    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const r = await tdFetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const j = await r.json();
     toast(j.ok ? '任务已开始' : (j.error || '任务失败'));
   } catch (e) { toast('请求失败'); }
@@ -1191,7 +1215,7 @@ async function runServerTask(path) {
 async function cloudSyncNow() {
   if (!confirm('同步分类配置和缩略图到迅雷云盘？')) return;
   try {
-    const r = await fetch('/cloudsync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const r = await tdFetch('/cloudsync', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     const j = await r.json();
     toast(j.ok ? '云端同步已开始' : (j.error || '云端同步失败'));
   } catch (e) { toast('请求失败'); }
@@ -1200,7 +1224,7 @@ async function cloudSyncNow() {
 async function shutdownServer() {
   if (!confirm('确定关闭本地管理服务？\\n\\n关闭后本页面将无法再操作，需要重新运行 review 才能打开。')) return;
   try {
-    await fetch('/shutdown', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    await tdFetch('/shutdown', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   } catch (e) { /* server may drop the connection immediately */ }
   document.body.innerHTML =
     '<div style="display:flex;align-items:center;justify-content:center;height:100vh;' +
@@ -1262,7 +1286,7 @@ async function setRating(id, stars) {
   const box = document.querySelector('.ratebox[data-id="' + id + '"]');
   if (box) box.outerHTML = starsHtml(id);
   try {
-    await fetch('/rating', {method:'POST', headers:{'Content-Type':'application/json'},
+    await tdFetch('/rating', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({id, stars: val})});
   } catch (e) {}
   if (minStars) renderReview();
@@ -1368,7 +1392,7 @@ function markHere(btn) {
   const card = btn.closest('.card'); const item = byId[card.dataset.id];
   MARKED_ID = item.id;
   updateReviewNav();
-  fetch('/mark', {method:'POST', headers:{'Content-Type':'application/json'},
+  tdFetch('/mark', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({index: idx, id: item.id, name: item.name})}).then(() => {
       const bar = document.getElementById('resume-bar');
       bar.style.display = 'block';
@@ -1383,10 +1407,10 @@ async function runOrganize() {
     delete_folders: document.getElementById('org-del').checked,
     clean_junk: document.getElementById('org-junk').checked,
     fix_inside: document.getElementById('org-fix').checked,
-    scope: orgScope,
+    scope: orgScopes,
   };
   const what = ['执行移动'];
-  if (opts.scope) what.push('仅限路径 ' + opts.scope);
+  if (opts.scope.length) what.push('仅限 ' + opts.scope.length + ' 个选中范围');
   if (opts.delete_folders) what.push('删除空白文件夹');
   if (opts.clean_junk) what.push('清理垃圾文件夹');
   if (opts.fix_inside) what.push('纠正 /整理 内错误归类');
@@ -1396,7 +1420,7 @@ async function runOrganize() {
   const fill = document.getElementById('org-fill');
   if (fill) { fill.style.width = '0'; fill.style.background = '#2f6fed'; fill.classList.add('indet'); }
   try {
-    const r = await fetch('/organize/apply', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/organize/apply', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(opts)});
     const j = await r.json();
     if (!j.ok) { msg.textContent = j.error || '无法开始'; return; }
@@ -1405,7 +1429,7 @@ async function runOrganize() {
   } catch (e) { msg.textContent = '失败：' + e; }
 }
 function pollOrganize() {
-  fetch('/organize/status').then(r => r.json()).then(s => {
+  tdFetch('/organize/status').then(r => r.json()).then(s => {
     const msg = document.getElementById('org-msg');
     const fill = document.getElementById('org-fill');
     if (s.running) {
@@ -1434,7 +1458,7 @@ async function runShots(mode, count) {
   const wEl = document.getElementById('shotsW');
   const workers = wEl ? (parseInt(wEl.value) || 0) : 0;
   try {
-    const r = await fetch('/shots', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/shots', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ mode, count, workers })});
     const j = await r.json();
     if (!j.ok) { msg.textContent = j.error || '无法开始'; return; }
@@ -1445,13 +1469,13 @@ async function runShots(mode, count) {
 async function stopShots() {
   const msg = document.getElementById('shots-msg');
   try {
-    await fetch('/shots/stop', {method:'POST', headers:{'Content-Type':'application/json'},
+    await tdFetch('/shots/stop', {method:'POST', headers:{'Content-Type':'application/json'},
       body: '{}'});
     if (msg) msg.textContent = '正在停止…（等待当前文件结束）';
   } catch (e) {}
 }
 function pollShots() {
-  fetch('/shots/status').then(r => r.json()).then(s => {
+  tdFetch('/shots/status').then(r => r.json()).then(s => {
     const msg = document.getElementById('shots-msg');
     if (s.running) {
       msg.textContent = (s.stopped ? '停止中… ' : '截图中 ') + s.current + '/' + (s.total || '?') +
@@ -1521,7 +1545,7 @@ async function runApply(ids) {
   const msg = document.getElementById('apply-msg');
   if (msg) msg.textContent = '删除中…';
   try {
-    const r = await fetch('/apply', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/apply', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ ids })});
     const j = await r.json();
     if (!j.ok) { if (msg) msg.textContent = j.error || '无法开始'; return; }
@@ -1529,7 +1553,7 @@ async function runApply(ids) {
   } catch (e) { if (msg) msg.textContent = '失败：' + e; }
 }
 function pollApply() {
-  fetch('/apply/status').then(r => r.json()).then(s => {
+  tdFetch('/apply/status').then(r => r.json()).then(s => {
     const msg = document.getElementById('apply-msg');
     if (s.running) {
       if (msg) msg.textContent = '删除中 ' + s.current + '/' + (s.total || '?');
@@ -1561,7 +1585,7 @@ function playHere(ev, el) {
   ev.preventDefault(); ev.stopPropagation();
   const v = byId[el.dataset.id];
   if (v && v.local_path) {
-    fetch('/open/' + encodeURIComponent(el.dataset.id)).catch(() => {});
+    tdFetch('/open/' + encodeURIComponent(el.dataset.id)).catch(() => {});
     return false;
   }
   const pv = document.getElementById('player-video');
@@ -1584,7 +1608,7 @@ async function submitSel() {
   let total = 0; ids.forEach(id => total += (byId[id]?.size||0));
   if (!confirm('导出 ' + ids.length + ' 个文件（' + fmtSize(total) + '）到删除清单？\n（不会删除，仅累加写入 selections.json，页面可继续操作）')) return;
   try {
-    const r = await fetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'},
+    const r = await tdFetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ delete: ids })});
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || '失败');
@@ -1932,7 +1956,14 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
                 self.end_headers()
                 return
             if auth_enabled and not self._session_ok():
-                self._redirect_login()
+                api = ((self.headers.get("X-Requested-With") or "").lower() == "xmlhttprequest"
+                       or parsed.path.startswith(("/thumb/", "/play/", "/download/",
+                                                   "/stream/", "/open/")))
+                if api:
+                    self._send(401, b'{"ok":false,"error":"login required"}',
+                               "application/json")
+                else:
+                    self._redirect_login()
                 return
             if parsed.path in ("/", "/index.html"):
                 self._send(200, render_index().encode("utf-8"))
@@ -1979,7 +2010,12 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
                 try:
                     qs = parse_qs(parsed.query or "")
                     fix = qs.get("fix_inside", ["0"])[0] in ("1", "true", "yes")
-                    scope = (qs.get("scope", [""])[0] or "").strip() or None
+                    scopes_raw = (qs.get("scopes", [""])[0] or "").strip()
+                    if scopes_raw:
+                        import json as _json
+                        scope = _json.loads(scopes_raw)
+                    else:
+                        scope = (qs.get("scope", [""])[0] or "").strip() or None
                     move_cats = categories.ids() - set(categories.RESERVED) - {"adult_other"}
                     if util.is_local():
                         from . import local_disk
@@ -2219,7 +2255,18 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
                 return
 
             if auth_enabled and not self._session_ok():
-                self._redirect_login()
+                api = ((self.headers.get("X-Requested-With") or "").lower() == "xmlhttprequest"
+                       or path.startswith("/organize") or path.startswith("/apply")
+                       or path.startswith("/shots") or path.startswith("/categories")
+                       or path.startswith("/manual") or path.startswith("/rating")
+                       or path.startswith("/cloudsync") or path.startswith("/scan")
+                       or path.startswith("/classify") or path.startswith("/submit")
+                       or path.startswith("/mark") or path.startswith("/rules"))
+                if api:
+                    self._send(401, b'{"ok":false,"error":"login required"}',
+                               "application/json")
+                else:
+                    self._redirect_login()
                 return
 
             try:
@@ -2293,7 +2340,8 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
                     "include_other": bool(data.get("include_other")),
                     "no_rescan": bool(data.get("no_rescan")),
                     "fix_inside": bool(data.get("fix_inside")),
-                    "scope": (str(data.get("scope") or "").strip() or None),
+                    "scope": data.get("scope") if isinstance(data.get("scope"), list)
+                             else ((str(data.get("scope") or "").strip() or None)),
                     "limit": int(data.get("limit") or 0) or None,
                 }
                 if not (opts["apply"] or opts["clean_junk"]):
