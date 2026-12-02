@@ -23,6 +23,18 @@ class ToolMissing(RuntimeError):
     pass
 
 
+MAX_FRAME_TIMEOUT = float(os.environ.get("THUNDER_MAX_FRAME_TIMEOUT", "25"))
+MAX_VIDEO_TIMEOUT = float(os.environ.get("THUNDER_MAX_VIDEO_TIMEOUT", "120"))
+
+
+def _frame_timeout(cfg):
+    return max(5.0, min(float(cfg.get("ffmpeg_timeout", 60)), MAX_FRAME_TIMEOUT))
+
+
+def _video_timeout(cfg):
+    return max(30.0, min(float(cfg.get("video_timeout", 300)), MAX_VIDEO_TIMEOUT))
+
+
 def _ffmpeg_exe():
     exe = shutil.which("ffmpeg")
     if exe:
@@ -71,12 +83,12 @@ def probe(url: str, cfg: dict) -> dict:
 def _probe_text(url: str, cfg: dict) -> dict:
     cmd = [
         _ffmpeg_exe(), "-hide_banner", "-nostdin",
-        "-rw_timeout", str(int(cfg["ffmpeg_timeout"] * 1_000_000)),
+        "-rw_timeout", str(int(_frame_timeout(cfg) * 1_000_000)),
         *_input_headers(url), "-i", url,
     ]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=cfg["ffmpeg_timeout"] + 15)
+                             timeout=_frame_timeout(cfg) + 15)
     except subprocess.TimeoutExpired:
         return {}
     text = (out.stderr or "") + (out.stdout or "")
@@ -94,12 +106,12 @@ def _probe_json(ffprobe: str, url: str, cfg: dict) -> dict:
     cmd = [
         ffprobe, "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams",
-        "-rw_timeout", str(int(cfg["ffmpeg_timeout"] * 1_000_000)),
+        "-rw_timeout", str(int(_frame_timeout(cfg) * 1_000_000)),
         *_input_headers(url), url,
     ]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=cfg["ffmpeg_timeout"] + 15)
+                             timeout=_frame_timeout(cfg) + 15)
     except subprocess.TimeoutExpired:
         util.log("ffprobe 超时", "WARN")
         return {}
@@ -133,7 +145,7 @@ def grab(url: str, seconds: float, out_path: Path, cfg: dict) -> str:
     width = cfg["thumb_width"]
     cmd = [
         _ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-rw_timeout", str(int(cfg["ffmpeg_timeout"] * 1_000_000)),
+        "-rw_timeout", str(int(_frame_timeout(cfg) * 1_000_000)),
         *_input_headers(url),
         "-ss", f"{max(0.0, seconds):.3f}",
         "-i", url,
@@ -144,7 +156,7 @@ def grab(url: str, seconds: float, out_path: Path, cfg: dict) -> str:
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=cfg["ffmpeg_timeout"])
+                              timeout=_frame_timeout(cfg))
     except subprocess.TimeoutExpired:
         util.log(f"截图超时 @ {seconds:.0f}s", "WARN")
         return "timeout"
@@ -404,10 +416,12 @@ def process_video(api, video: dict, cfg: dict, resume: bool = True,
         say(f"[{name}] 无法获取时长，改用固定时间点", "WARN")
 
     retries = max(1, int(cfg.get("frame_retries", 2)))
-    video_timeout = float(cfg.get("video_timeout", 300))
+    video_timeout = _video_timeout(cfg)
     started = time.time()
     thumbs: list[str] = []
     timeouts = 0
+    consecutive_failures = 0
+    link_failures = 0
     for i, seconds in enumerate(times, start=1):
         if stop is not None and stop.is_set():
             say(f"[{name}] 已停止，跳过剩余 {needed - i + 1} 张", "WARN")
@@ -430,10 +444,14 @@ def process_video(api, video: dict, cfg: dict, resume: bool = True,
             t = time.time()
             try:
                 url = _fresh_url(api, video["id"], cfg)
+                link_failures = 0
             except Exception as exc:
                 res = "error"
+                link_failures += 1
                 say(f"[{name}] 第 {i}/{needed} 张取链失败（{attempt}/{retries}）: {exc}", "WARN")
                 time.sleep(1)
+                if link_failures >= 2:
+                    break
                 continue
             res = grab(url, seconds, out_path, cfg)
             if res == "ok":
@@ -444,26 +462,27 @@ def process_video(api, video: dict, cfg: dict, resume: bool = True,
             report(f"重试 {i}/{needed} {attempt}/{retries}")
             say(f"[{name}] 第 {i}/{needed} 张第 {attempt}/{retries} 次{kind}（{time.time() - t:.1f}s）", "WARN")
             if res == "timeout":
-                break  # 超时说明该区段不可达，重试无意义
+                break
             time.sleep(1)
 
         if res == "ok":
             timeouts = 0
+            consecutive_failures = 0
             report(f"截图 {i}/{needed} ✓")
-        elif res == "timeout":
-            timeouts += 1
-            report(f"截图 {i}/{needed} ✗")
-            if timeouts >= 2:
-                say(f"[{name}] 连续 {timeouts} 张超时，放弃该视频剩余帧", "WARN")
-                break
         else:
+            timeouts += 1 if res == "timeout" else 0
+            consecutive_failures += 1
             report(f"截图 {i}/{needed} ✗")
-            say(f"[{name}] 第 {i}/{needed} 张最终失败", "ERROR")
+            say(f"[{name}] 第 {i}/{needed} 张最终失败", "WARN")
+            if consecutive_failures >= 2 or timeouts >= 2 or link_failures >= 2:
+                say(f"[{name}] 连续失败/超时，跳过该视频剩余 {needed - i} 张", "WARN")
+                break
 
     video["thumbs"] = thumbs
     video["done"] = len(thumbs) > 0
+    video["skipped"] = (len(thumbs) < needed)
     if len(thumbs) < needed:
-        video["error"] = f"仅生成 {len(thumbs)}/{needed} 张截图"
+        video["error"] = f"仅生成 {len(thumbs)}/{needed} 张截图（已跳过）"
         say(f"[{name}] {video['error']}", "WARN")
     else:
         video["error"] = None

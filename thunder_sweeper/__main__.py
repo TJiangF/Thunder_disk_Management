@@ -142,6 +142,19 @@ def _pending(videos: list[dict], needed: int, state: dict, retry_failed: bool) -
     return out
 
 
+def _retry_pool(videos: list[dict], needed: int, state: dict) -> list[dict]:
+    """Previously attempted but incomplete/failed videos."""
+    out = []
+    for v in videos:
+        if screenshots.is_complete(v, needed):
+            continue
+        rec = state.get(str(v["id"]))
+        if not rec:
+            continue
+        out.append(v)
+    return out
+
+
 def cmd_shots(args, cfg, api_factory=None):
     screenshots.ensure_tools()
     provider = None if api_factory is not None else chrome_tokens.load_provider(cfg)
@@ -288,7 +301,7 @@ def cmd_review(args, cfg):
 
     shots_fn = None
     if api is not None:
-        def shots_fn(mode, count, workers, on_progress, stop=None):
+        def shots_fn(mode, count, workers, on_progress, stop=None, retry_failed=False):
             needed = len(cfg["fractions"])
             state = _load_shots_state()
             state_lock = threading.Lock()
@@ -298,7 +311,10 @@ def cmd_review(args, cfg):
                     _record_shot(state, video)
                     _save_shots_state(state)
 
-            pool = _pending(videos, needed, state, False)
+            if retry_failed:
+                pool = _retry_pool(videos, needed, state)
+            else:
+                pool = _pending(videos, needed, state, False)
             selected = pool if mode == "all" else pool[: max(1, int(count))]
             requested = int(workers or cfg.get("workers", 3))
             workers = util.cap_workers(requested)
@@ -976,7 +992,7 @@ def cmd_local_review(args, cfg):
     def download_url_fn(fid):
         return f"/stream/{fid}?download=1"
 
-    def shots_fn(mode, count, workers, on_progress, stop=None):
+    def shots_fn(mode, count, workers, on_progress, stop=None, retry_failed=False):
         state = _load_shots_state()
         state_lock = threading.Lock()
 
@@ -985,7 +1001,10 @@ def cmd_local_review(args, cfg):
                 _record_shot(state, video)
                 _save_shots_state(state)
 
-        pool = _pending(videos, needed, state, False)
+        if retry_failed:
+            pool = _retry_pool(videos, needed, state)
+        else:
+            pool = _pending(videos, needed, state, False)
         selected = pool if mode == "all" else pool[: max(1, int(count))]
         requested = int(workers or cfg.get("workers", 3))
         workers = util.cap_workers(requested)

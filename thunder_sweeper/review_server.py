@@ -280,7 +280,9 @@ PAGE = r"""<!doctype html>
              style="width:90px;background:#0f1115;color:#e6e8eb;border:1px solid #3a3f47;border-radius:6px;padding:5px 8px">
       <button onclick="runShots('more', parseInt(document.getElementById('shotsN').value)||100)">继续截图 N 个</button>
       <button onclick="runShots('all')">全部截图</button>
+      <button onclick="retryFailedShots()">重试失败/半截</button>
       <button class="danger" onclick="stopShots()">停止</button>
+      <span id="shots-summary" class="stat" style="margin-left:10px">截图状态加载中…</span>
       <span class="stat" style="margin-left:10px">并发</span>
       <input id="shotsW" type="number" value="3" min="1"
              style="width:56px;background:#0f1115;color:#e6e8eb;border:1px solid #3a3f47;border-radius:6px;padding:5px 8px">
@@ -546,6 +548,7 @@ function render() {
   renderStat();
   if (tab === 'dedupe') { DEDUPE ? renderDedupe() : loadDedupe(); }
   if (tab === 'organize') { ORGANIZE ? renderOrganize() : loadOrganize(); }
+  if (tab === 'review') loadShotsSummary();
   if (tab === 'files') renderFiles();
   if (tab === 'review') renderReview();
   if (tab === 'selected') renderSelected();
@@ -1453,18 +1456,34 @@ function pollOrganize() {
 }
 
 /* ---------------- run shots from the page ---------------- */
-async function runShots(mode, count) {
+async function loadShotsSummary() {
+  const el = document.getElementById('shots-summary');
+  if (!el) return;
+  try {
+    const r = await tdFetch('/shots/status');
+    const j = await r.json();
+    const s = j.summary || {};
+    el.textContent = '截图：' + (s.complete || 0) + ' 完整 / ' + (s.partial || 0) +
+                    ' 半截 / ' + (s.failed || 0) + ' 失败 / 共 ' + (s.videos || 0) + ' 个视频';
+  } catch (e) { el.textContent = '截图状态不可用'; }
+}
+async function runShots(mode, count, retryFailed) {
   const msg = document.getElementById('shots-msg');
   const wEl = document.getElementById('shotsW');
   const workers = wEl ? (parseInt(wEl.value) || 0) : 0;
   try {
     const r = await tdFetch('/shots', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ mode, count, workers })});
+      body: JSON.stringify({ mode, count, workers, retry_failed: !!retryFailed })});
     const j = await r.json();
     if (!j.ok) { msg.textContent = j.error || '无法开始'; return; }
     msg.textContent = '截图任务已开始…';
     pollShots();
   } catch (e) { msg.textContent = '失败：' + e; }
+}
+async function retryFailedShots() {
+  if (!confirm('重试已尝试但失败/半截的视频？慢或失败的视频会自动跳过。')) return;
+  await runShots('all', 0, true);
+  setTimeout(loadShotsSummary, 1200);
 }
 async function stopShots() {
   const msg = document.getElementById('shots-msg');
@@ -1491,6 +1510,7 @@ function pollShots() {
                  v.width = u.width || v.width; v.height = u.height || v.height; }
       }
       if (tab === 'review') renderReview();
+      loadShotsSummary();
     }
   }).catch(() => setTimeout(pollShots, 1500));
 }
@@ -1654,6 +1674,7 @@ render();
 syncHeaderHeight();
 _bindTableDrag();
 populateBatchSelect();
+loadShotsSummary();
 </script>
 </body>
 </html>
@@ -1842,14 +1863,15 @@ def serve(videos: list[dict], port: int = 8765, open_browser: bool = True,
                 apply_state["running"] = False
                 apply_state["finished"] = True
 
-    def _shots_worker(mode: str, count: int, workers: int) -> None:
+    def _shots_worker(mode: str, count: int, workers: int, retry_failed: bool = False) -> None:
         shots_stop.clear()
         try:
             def on_progress(i, total, video):
                 with shots_lock:
                     shots_state.update(current=i, total=total, name=video.get("name"))
 
-            selected = shots_fn(mode, count, workers, on_progress, stop=shots_stop)
+            selected = shots_fn(mode, count, workers, on_progress, stop=shots_stop,
+                                retry_failed=retry_failed)
             with shots_lock:
                 shots_state["updated"] = [{
                     "id": v["id"], "thumbs": v.get("thumbs") or [], "done": v.get("done"),
@@ -1991,6 +2013,32 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
             if parsed.path == "/shots/status":
                 with shots_lock:
                     payload = {"ok": True, **shots_state}
+                try:
+                    cfg = util.load_config()
+                    needed = len(cfg.get("fractions") or [])
+                    state = util.read_json(util.SHOTS_STATE_FILE, {}) or {}
+                    vids = util.read_json(util.VIDEOS_FILE) or dataset
+                    complete = partial = failed = 0
+                    for rec in state.values():
+                        thumbs = int(rec.get("thumbs") or 0)
+                        if thumbs >= needed and not rec.get("error"):
+                            complete += 1
+                        elif thumbs > 0:
+                            partial += 1
+                        else:
+                            failed += 1
+                    payload["summary"] = {
+                        "videos": len(vids),
+                        "attempted": len(state),
+                        "complete": complete,
+                        "partial": partial,
+                        "failed": failed,
+                        "untried": max(0, len(vids) - len(state)),
+                    }
+                except Exception:
+                    payload["summary"] = {"videos": 0, "attempted": 0,
+                                          "complete": 0, "partial": 0, "failed": 0,
+                                          "untried": 0}
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                            "application/json")
                 return
@@ -2386,7 +2434,9 @@ button{{width:100%;margin-top:18px;background:#2f6fed;color:#fff;border:0;border
                 except (TypeError, ValueError):
                     workers = 0
                 util.log(f"开始截图任务：mode={mode} count={count} workers={workers or '默认'}")
-                threading.Thread(target=_shots_worker, args=(mode, count, workers),
+                retry_failed = bool(data.get("retry_failed"))
+                threading.Thread(target=_shots_worker,
+                                 args=(mode, count, workers, retry_failed),
                                  daemon=True).start()
                 self._send(200, b'{"ok":true}', "application/json")
                 return
