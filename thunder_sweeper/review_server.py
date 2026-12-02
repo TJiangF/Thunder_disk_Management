@@ -197,6 +197,7 @@ PAGE = r"""<!doctype html>
     <h1>迅雷云盘管家</h1>
     <div class="tabs">
       <div class="tab active" data-tab="files" onclick="setTab('files')">文件管理</div>
+      <div class="tab" data-tab="new" onclick="setTab('new')">新增 <span id="newcount">0</span></div>
       <div class="tab" data-tab="dedupe" onclick="setTab('dedupe')">重复去重</div>
       <div class="tab" data-tab="organize" onclick="setTab('organize')">整理</div>
       <div class="tab" data-tab="review" onclick="setTab('review')">视频审核</div>
@@ -272,6 +273,24 @@ PAGE = r"""<!doctype html>
       <th data-sort="size" style="width:110px">大小</th>
       <th style="width:90px">分类</th><th style="width:70px"></th>
     </tr></thead><tbody id="tbody"></tbody></table>
+  </section>
+  <section id="view-new" class="hidden">
+    <div class="row" style="margin-bottom:10px">
+      <button class="primary" onclick="autoClassifyNew()">一键自动分类</button>
+      <select id="new-cat" style="background:#0f1115;color:#e6e8eb;border:1px solid #3a3f47;border-radius:6px;padding:5px 8px"></select>
+      <button onclick="applyManualNew()">手动分类选中</button>
+      <button onclick="clearNewSelection()">清空选择</button>
+      <span id="new-msg" class="stat"></span>
+    </div>
+    <table id="new-table">
+      <thead><tr>
+        <th style="width:34px"></th>
+        <th>名称</th>
+        <th style="width:110px">大小</th>
+        <th style="width:110px">自动建议</th>
+      </tr></thead>
+      <tbody id="new-list"></tbody>
+    </table>
   </section>
   <section id="view-review" class="hidden">
     <div class="row review-bar">
@@ -541,6 +560,7 @@ function render() {
   document.getElementById('view-dedupe').classList.toggle('hidden', tab !== 'dedupe');
   document.getElementById('view-organize').classList.toggle('hidden', tab !== 'organize');
   document.getElementById('view-files').classList.toggle('hidden', tab !== 'files');
+  document.getElementById('view-new').classList.toggle('hidden', tab !== 'new');
   document.getElementById('view-review').classList.toggle('hidden', tab !== 'review');
   document.getElementById('view-selected').classList.toggle('hidden', tab !== 'selected');
   document.getElementById('view-rules').classList.toggle('hidden', tab !== 'rules');
@@ -550,12 +570,74 @@ function render() {
   if (tab === 'organize') { ORGANIZE ? renderOrganize() : loadOrganize(); }
   if (tab === 'review') loadShotsSummary();
   if (tab === 'files') renderFiles();
+  if (tab === 'new') renderNew();
   if (tab === 'review') renderReview();
   if (tab === 'selected') renderSelected();
   if (tab === 'rules') renderRules();
   updateReviewNav();
 }
 
+/* ---------------- new videos ---------------- */
+const NEW = VIDEOS.filter(v => v.unclassified);
+const newSelected = new Set();
+function renderNew() {
+  const box = document.getElementById('new-list');
+  if (!box) return;
+  const ec = document.getElementById('newcount');
+  if (ec) ec.textContent = NEW.length;
+  if (!NEW.length) {
+    box.innerHTML = '<tr><td colspan="4" class="stat">暂无未分类的新增视频</td></tr>';
+    return;
+  }
+  box.innerHTML = NEW.map(v => (
+    `<tr>
+      <td><input type="checkbox" data-id="${v.id}" ${newSelected.has(v.id) ? 'checked' : ''} onchange="toggleNew(this.dataset.id)"></td>
+      <td>${esc(v.name)}</td>
+      <td>${fmtSize(v.size)}</td>
+      <td>${esc(LABELS[v.auto_category] || v.auto_category || '未知')}</td>
+    </tr>`
+  )).join('');
+  const cbox = document.getElementById('new-cat');
+  if (cbox && !cbox.options.length) {
+    cbox.innerHTML = CATEGORIES.map(c => {
+      const prefix = '　'.repeat(c.depth || 0);
+      const label = prefix + esc(c.name);
+      return `<option value="${esc(c.id)}">${label}</option>`;
+    }).join('');
+  }
+}
+function toggleNew(id) {
+  if (newSelected.has(id)) newSelected.delete(id);
+  else newSelected.add(id);
+}
+function clearNewSelection() {
+  newSelected.clear();
+  renderNew();
+}
+async function autoClassifyNew() {
+  if (!NEW.length) { toast('当前没有新增视频'); return; }
+  if (!confirm(`确认自动分类 ${NEW.length} 个新增视频？`)) return;
+  try {
+    await tdFetch('/classify', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    toast('已启动自动分类，稍后自动刷新');
+    setTimeout(() => location.reload(), 2500);
+  } catch (e) { toast('自动分类失败：' + e); }
+}
+async function applyManualNew() {
+  const ids = [...newSelected].filter(id => NEW.some(v => v.id === id));
+  const cat = document.getElementById('new-cat') ? document.getElementById('new-cat').value : '';
+  if (!ids.length) { toast('请先勾选要手动分类的视频'); return; }
+  if (!cat) { toast('请选择分类'); return; }
+  if (!confirm(`确认把选中的 ${ids.length} 个视频归到「${LABELS[cat] || cat}」？`)) return;
+  try {
+    const r = await tdFetch('/manual_batch', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ids, category: cat})});
+    const j = await r.json();
+    if (!j.ok) { toast(j.error || '手动分类失败'); return; }
+    toast('已应用手动分类，稍后自动刷新');
+    setTimeout(() => location.reload(), 2000);
+  } catch (e) { toast('手动分类失败：' + e); }
+}
 /* ---------------- duplicate finder ---------------- */
 let DEDUPE = null;
 const dedupeExpanded = new Set();
@@ -1719,6 +1801,7 @@ def build_html(videos: list[dict], resume_index: int = -1,
         "category": v.get("category", "unknown"),
         "auto_category": v.get("auto_category", v.get("category", "unknown")),
         "manual": bool(v.get("manual")),
+        "unclassified": bool(v.get("unclassified")),
         "thumbs": v.get("thumbs") or [],
     } for v in videos]
     html = PAGE.replace("__VIDEOS_JSON__", _embed(slim))

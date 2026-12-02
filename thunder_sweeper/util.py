@@ -106,7 +106,9 @@ def _apply_root(root: Path, sub: str = "data") -> None:
     g["ROOT"] = root
     g["DATA_DIR"] = data
     g["THUMB_DIR"] = data / "thumbs"
-    g["TOKENS_FILE"] = data / "tokens.json"
+    g["TOKENS_FILE"] = Path(
+        os.environ.get("THUNDER_TOKENS_FILE") or (data / "tokens.json")
+    )
     g["VIDEOS_FILE"] = data / "videos.json"
     g["FILES_FILE"] = data / "files.json"
     g["CLASSIFIED_FILE"] = data / "classified.json"

@@ -273,6 +273,7 @@ def cmd_review(args, cfg):
         v["auto_category"] = auto
         v["category"] = manual.get(cid, rec.get("category", auto))
         v["manual"] = cid in manual
+        v["unclassified"] = cid not in recs
         v["thumbs"] = screenshots.disk_thumbs(cid, needed)
 
     with_thumbs = sum(1 for v in videos if v["thumbs"])
